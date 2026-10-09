@@ -2,6 +2,7 @@
 
 #include "GPUTessellationMeshBuilder.h"
 #include "GPUTessellationComputeShaders.h"
+#include "GPUTessellationLOD.h"
 #include "GPUTessellationComponent.h"
 #include "GPUOceanFFTShaders.h"
 #include "RenderGraphBuilder.h"
@@ -132,47 +133,39 @@ namespace GPUTessellationOceanInternal
 }
 
 
+bool FGPUTessellationMeshBuilder::TryCalculateGridResolution(int32 TessellationFactor, FIntPoint& OutResolution, int32 MaxResolution)
+{
+	OutResolution = FIntPoint::ZeroValue;
+	int64 Segments = int64(FMath::Max(1, TessellationFactor)) * 4;
+	const int64 SegmentCap = MaxResolution > 0 ? FMath::Max(8, MaxResolution - 1) : MAX_int64;
+	Segments = FMath::Min(Segments, SegmentCap);
+	Segments = FMath::Min(FMath::DivideAndRoundUp(FMath::Max<int64>(8, Segments), int64(8)) * 8, SegmentCap);
+	// Bound the axis before squaring so even an INT_MAX factor cannot overflow int64.
+	if (Segments >= MAX_int32) { return false; }
+	const int64 Quads = Segments * Segments;
+	if (Quads > MAX_int32 / 6) { return false; }
+	const int64 Vertices = (Segments + 1) * (Segments + 1);
+	const int64 Indices = Quads * 6;
+	const uint64 BufferByteLimit = FMath::Min<uint64>(MAX_uint32, GRHIGlobals.MaxViewSizeBytesForNonTypedBuffer);
+	if (Vertices > MAX_int32 || uint64(Vertices) * sizeof(FVector3f) > BufferByteLimit
+		|| uint64(Indices) * sizeof(uint32) > BufferByteLimit)
+	{
+		return false;
+	}
+	OutResolution = FIntPoint(int32(Segments + 1));
+	return true;
+}
+
 FIntPoint FGPUTessellationMeshBuilder::CalculateResolution(float TessellationFactor) const
 {
-	// Single-mesh default cap: 4097 verts per edge when visual subdivision raises the effective
-	// tessellation factor above the base UI cap. This is intentionally expensive and opt-in.
 	return CalculateResolutionWithCap(TessellationFactor, 4097);
 }
 
 FIntPoint FGPUTessellationMeshBuilder::CalculateResolutionWithCap(float TessellationFactor, int32 MaxResolutionOverride) const
 {
-	// Convert tessellation factor to "segment" count so adjacent LODs share divisors.
-	// Each factor step contributes 4 segments (matching historical density), then we add 1 vertex
-	// to close the grid so seams can collapse cleanly between high/low detail edges.
-	const int32 ThreadGroupSize = 8; // must match THREADGROUP_SIZE_X/Y in shaders
-	const int32 MaxResolution = FMath::Max(ThreadGroupSize + 1, MaxResolutionOverride);
-	const int32 MaxSegments = MaxResolution - 1;
-
-	const int32 RoundedFactor = FMath::Max(1, FMath::RoundToInt(TessellationFactor));
-	int32 DesiredSegments = RoundedFactor * 4;
-
-	// Warn-once when the requested factor is silently clamped so users do not chase a UI value
-	// that has no visible effect (the old behavior — cap was ~254 with MaxResolution=1024).
-	static int32 LastWarnedFactor = 0;
-	const int32 EffectiveFactorCap = MaxSegments / 4;
-	if (RoundedFactor > EffectiveFactorCap && RoundedFactor != LastWarnedFactor)
-	{
-		LastWarnedFactor = RoundedFactor;
-		UE_LOG(LogTemp, Warning,
-			TEXT("GPUTessellation: TessellationFactor=%d exceeds effective cap (%d for MaxResolution=%d). Clamping."),
-			RoundedFactor, EffectiveFactorCap, MaxResolution);
-	}
-
-	DesiredSegments = FMath::Clamp(DesiredSegments, ThreadGroupSize, MaxSegments);
-
-	// Pad the segment count (not the vertex count) to the threadgroup size so compute dispatches stay aligned.
-	int32 Segments = FMath::DivideAndRoundUp(DesiredSegments, ThreadGroupSize) * ThreadGroupSize;
-	Segments = FMath::Clamp(Segments, ThreadGroupSize, MaxSegments);
-
-	// Add the extra vertex necessary to close the grid, ensuring adjacent patch edges now line up exactly.
-	const int32 Resolution = FMath::Min(Segments + 1, MaxResolution);
-
-	return FIntPoint(Resolution, Resolution);
+	FIntPoint Resolution;
+	TryCalculateGridResolution(FMath::RoundToInt(TessellationFactor), Resolution, MaxResolutionOverride);
+	return Resolution;
 }
 
 void FGPUTessellationMeshBuilder::ExecuteTessellationPipeline(
@@ -189,7 +182,13 @@ void FGPUTessellationMeshBuilder::ExecuteTessellationPipeline(
 	UTexture* VectorDisplacementTexture)
 {
 	// Calculate resolution
-	FIntPoint Resolution = CalculateResolutionWithCap(Settings.TessellationFactor, MaxResolutionOverride);
+	FIntPoint Resolution;
+	if (!TryCalculateGridResolution(Settings.TessellationFactor, Resolution, MaxResolutionOverride))
+	{
+		OutMeshData.Reset();
+		UE_LOG(LogTemp, Error, TEXT("GPU Tessellation: factor %d exceeds buffer/addressing limits; readback request rejected."), Settings.TessellationFactor);
+		return;
+	}
 	int32 VertexCount = Resolution.X * Resolution.Y;
 	int32 IndexCount = (Resolution.X - 1) * (Resolution.Y - 1) * 6;
 
@@ -350,9 +349,9 @@ void FGPUTessellationMeshBuilder::DispatchVertexGeneration(
 	// Get shader
 	TShaderMapRef<FGPUVertexGenerationCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 
-	// Linear 1D dispatch: one thread per vertex slot. Matches displacement/normal pattern.
-	// 2D dispatch caused the corner thread to silently skip its 3 UAV writes on some drivers.
-	FIntVector GroupCount(FMath::DivideAndRoundUp(VertexCount, 64), 1, 1);
+	// Keep one linear thread per vertex, wrapping groups into Y/Z when X exceeds the RHI limit.
+	// The shader unwraps group IDs and retains a single bounds check, including closing corners.
+	const FIntVector GroupCount = FComputeShaderUtils::GetGroupCountWrapped(VertexCount, 64);
 
 	// Add compute pass
 	GraphBuilder.AddPass(
@@ -466,7 +465,7 @@ void FGPUTessellationMeshBuilder::DispatchDisplacement(
 	TShaderMapRef<FGPUDisplacementCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 
 	// Calculate dispatch size
-	FIntVector GroupCount(FMath::DivideAndRoundUp(VertexCount, 64), 1, 1);
+	const FIntVector GroupCount = FComputeShaderUtils::GetGroupCountWrapped(VertexCount, 64);
 
 	// Add compute pass
 	GraphBuilder.AddPass(
@@ -585,7 +584,7 @@ void FGPUTessellationMeshBuilder::DispatchNormalCalculation(
 	TShaderMapRef<FGPUNormalCalculationCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 
 	// Calculate dispatch size
-	FIntVector GroupCount(FMath::DivideAndRoundUp(VertexCount, 64), 1, 1);
+	const FIntVector GroupCount = FComputeShaderUtils::GetGroupCountWrapped(VertexCount, 64);
 
 	// Add compute pass
 	GraphBuilder.AddPass(
@@ -633,10 +632,8 @@ void FGPUTessellationMeshBuilder::DispatchIndexGeneration(
 	// Get shader
 	TShaderMapRef<FGPUIndexGenerationCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 
-	// Linear 1D dispatch: one thread per quad. Matches vertex/displacement/normal pattern.
-	// 2D dispatch caused the corner thread (last X, last Y) to silently skip its 6 index
-	// writes on some drivers, leaving degenerate triangles referencing vertex 0.
-	FIntVector GroupCount(FMath::DivideAndRoundUp(QuadCount, 64), 1, 1);
+	// Keep linear quad indexing while respecting each dispatch dimension's RHI limit.
+	const FIntVector GroupCount = FComputeShaderUtils::GetGroupCountWrapped(QuadCount, 64);
 
 	// Add compute pass
 	GraphBuilder.AddPass(
@@ -767,7 +764,14 @@ void FGPUTessellationMeshBuilder::ExecuteTessellationPipeline(
 	UTexture* VectorDisplacementTexture)
 {
 	// Calculate resolution
-	FIntPoint Resolution = CalculateResolution(Settings.TessellationFactor);
+	FIntPoint Resolution;
+	const int32 ResolutionCap = Settings.LODMode == EGPUTessellationLODMode::Disabled ? 0 : 4097;
+	if (!TryCalculateGridResolution(Settings.TessellationFactor, Resolution, ResolutionCap))
+	{
+		OutGPUBuffers.Reset();
+		UE_LOG(LogTemp, Error, TEXT("GPU Tessellation: fixed factor %d exceeds buffer/addressing limits; generation rejected without clamping."), Settings.TessellationFactor);
+		return;
+	}
 	int32 VertexCount = Resolution.X * Resolution.Y;
 	int32 IndexCount = (Resolution.X - 1) * (Resolution.Y - 1) * 6;
 
@@ -940,6 +944,15 @@ void FGPUTessellationMeshBuilder::CalculateQuadtreePatchState(
 	const FConvexVolume* ViewFrustum,
 	TArray<FGPUTessellationPatchInfo>& OutPatchInfo) const
 {
+	if (Settings.LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced || Settings.LODMode == EGPUTessellationLODMode::CDLODPatches)
+	{
+		BuildBalancedGPUTessellationLeaves(Settings, LocalToWorld, CameraPosition, OutPatchInfo);
+		if (Settings.LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced && Settings.bEnableQuadtreeEdgeStitching)
+		{
+			ComputeQuadtreeEdgeTransitions(OutPatchInfo, 1 << FMath::FloorLog2(FMath::Clamp(Settings.QuadtreeMaxEdgeCollapseFactor, 2, 64)));
+		}
+		return;
+	}
 	OutPatchInfo.Reset();
 
 	const int32 RootTileCountX = FMath::Clamp(Settings.QuadtreeRootTileCountX, 1, 8);

@@ -68,7 +68,7 @@ void GenerateGPUTiledTessellationGeometry(
 	IndexParams->OutputIndices = GraphBuilder.CreateUAV(Indices, PF_R32_UINT);
 	TShaderMapRef<FGPUIndexGenerationCS> IndexShader(GetGlobalShaderMap(FeatureLevel));
 	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("GPUTiled.SharedTopology"), IndexShader,
-		IndexParams, FComputeShaderUtils::GetGroupCount(QuadsPerTile * QuadsPerTile, 64));
+		IndexParams, FComputeShaderUtils::GetGroupCountWrapped(QuadsPerTile * QuadsPerTile, 64));
 	TRefCountPtr<FRDGPooledBuffer> PooledIndices;
 	GraphBuilder.QueueBufferExtraction(Indices, &PooledIndices, ERHIAccess::VertexOrIndexBuffer);
 

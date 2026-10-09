@@ -3,6 +3,8 @@
 #include "GPUTessellationComponent.h"
 #include "GPUTessellationRendering.h"
 #include "GPUTessellationSceneProxy.h"
+#include "GPUCDLODTessellationSceneProxy.h"
+#include "GPUTessellationLOD.h"
 #include "GPUTessellationMeshBuilder.h"
 #include "Materials/MaterialInterface.h"
 #include "Engine/Texture2D.h"
@@ -404,6 +406,9 @@ UGPUTessellationComponent::UGPUTessellationComponent(const FObjectInitializer& O
 void UGPUTessellationComponent::OnRegister()
 {
 	Super::OnRegister();
+#if WITH_EDITOR
+	RefreshGeometryEstimates();
+#endif
 	PrecachePSOs();
 
 	// Update bounds before scene proxy creation
@@ -454,6 +459,9 @@ void UGPUTessellationComponent::OnUnregister()
 void UGPUTessellationComponent::TickComponent(float DeltaTime, enum ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+#if WITH_EDITOR
+	RefreshGeometryEstimates();
+#endif
 	
 	if (!bAutoUpdate)
 	{
@@ -500,6 +508,7 @@ void UGPUTessellationComponent::TickComponent(float DeltaTime, enum ELevelTick T
 		}
 
 		case EGPUTessellationLODMode::DistanceBasedQuadtree:
+		case EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced:
 		{
 			UpdateQuadtreeLOD(DeltaTime);
 			break;
@@ -519,7 +528,8 @@ void UGPUTessellationComponent::TickComponent(float DeltaTime, enum ELevelTick T
 	{
 		MarkCollisionMeshDirty();
 		MarkWaterSurfaceReadbackDirty();
-		MarkRenderStateDirty();
+		// CDLOD samples the current RHI texture in the vertex shader; keep its shared grid.
+		if (!IsCDLODTessellationMode(TessellationSettings.LODMode)) { MarkRenderStateDirty(); }
 	}
 
 	// Texture-streaming completion detection.
@@ -573,6 +583,17 @@ void UGPUTessellationComponent::CollectPSOPrecacheData(const FPSOPrecacheParams&
 
 FPrimitiveSceneProxy* UGPUTessellationComponent::CreateSceneProxy()
 {
+	const FGPUTessellationSettings EffectiveSettings = GetEffectiveTessellationSettings();
+	if (IsCDLODTessellationMode(EffectiveSettings.LODMode))
+	{
+		if (EffectiveSettings.bUseVectorDisplacement || EffectiveSettings.OceanSettings.WaveMode != EGPUOceanWaveMode::Disabled ||
+			EffectiveSettings.NormalCalculationMethod == EGPUTessellationNormalMethod::FromNormalMap)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("GPU CDLOD supports scalar heightfields; disable vector displacement/ocean waves and use a heightfield normal mode."));
+			return nullptr;
+		}
+		return new FGPUCDLODTessellationSceneProxy(this);
+	}
 	if (TessellationSettings.TessellationFactor > 0.0f)
 	{
 		return new FGPUTessellationSceneProxy(this);
@@ -593,7 +614,7 @@ FBoxSphereBounds UGPUTessellationComponent::CalcBounds(const FTransform& LocalTo
 	float HalfSizeY = EffectiveSettings.PlaneSizeY * 0.5f;
 	float MaxDisplacement = EffectiveSettings.bUseVectorDisplacement && !EffectiveSettings.bAddScalarHeightDisplacementToVector
 		? 0.0f
-		: EffectiveSettings.DisplacementIntensity + FMath::Abs(EffectiveSettings.DisplacementOffset);
+		: FMath::Abs(EffectiveSettings.DisplacementIntensity) + FMath::Abs(EffectiveSettings.DisplacementOffset);
 	if (EffectiveSettings.bUseVectorDisplacement)
 	{
 		const FVector VectorScale = EffectiveSettings.VectorDisplacementScale * EffectiveSettings.VectorDisplacementIntensity;
@@ -756,6 +777,7 @@ bool UGPUTessellationComponent::ContainsPhysicsTriMeshData(bool InUseAllTriData)
 void UGPUTessellationComponent::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
 	Super::PostEditChangeProperty(PropertyChangedEvent);
+	RefreshGeometryEstimates();
 	
 	// Update mesh when properties change
 	if (PropertyChangedEvent.Property)
@@ -771,6 +793,9 @@ void UGPUTessellationComponent::PostEditChangeProperty(FPropertyChangedEvent& Pr
 
 void UGPUTessellationComponent::UpdateTessellatedMesh()
 {
+#if WITH_EDITOR
+	RefreshGeometryEstimates();
+#endif
 	MarkRenderStateDirty();
 }
 
@@ -919,14 +944,41 @@ FIntPoint UGPUTessellationComponent::GetTessellationResolution() const
 
 int32 UGPUTessellationComponent::ApplyGeometrySubdivisionMultiplier(int32 TessellationFactor) const
 {
-	int32 EffectiveFactor = FMath::Clamp(TessellationFactor, 1, 1024);
+	const bool bFixedResolution = TessellationSettings.LODMode == EGPUTessellationLODMode::Disabled;
+	int64 EffectiveFactor = FMath::Max(1, TessellationFactor);
 	if (TessellationSettings.bSubdivideHardEdges)
 	{
-		const int32 Multiplier = FMath::Clamp(TessellationSettings.SubdivisionMultiplier, 2, 8);
-		EffectiveFactor = FMath::Clamp(EffectiveFactor * Multiplier, 1, 1024);
+		EffectiveFactor *= FMath::Clamp(TessellationSettings.SubdivisionMultiplier, 2, 8);
 	}
-	return EffectiveFactor;
+	// Saturating only at the property representation limit avoids signed overflow; an
+	// unrepresentable grid is then rejected by the shared grid sizing helper.
+	return int32(FMath::Min<int64>(EffectiveFactor, bFixedResolution ? MAX_int32 : 1024));
 }
+
+#if WITH_EDITOR
+void UGPUTessellationComponent::RefreshGeometryEstimates()
+{
+	ApproximateTriangleCount = ApproximateVertexCount = 0;
+	ApproximateMeshBufferMiB = 0;
+	bShowFixedResolutionEstimates = TessellationSettings.LODMode == EGPUTessellationLODMode::Disabled;
+	if (!bShowFixedResolutionEstimates)
+	{
+		GeometryEstimateStatus = TEXT("Fixed-resolution estimates apply when LOD is disabled.");
+		return;
+	}
+	FIntPoint Resolution;
+	if (!FGPUTessellationMeshBuilder::TryCalculateGridResolution(GetEffectiveTessellationSettings().TessellationFactor, Resolution))
+	{
+		GeometryEstimateStatus = TEXT("Request exceeds RHI buffer/addressing limits; rendering and baking reject it.");
+		return;
+	}
+	const int64 Quads = int64(Resolution.X - 1) * (Resolution.Y - 1);
+	ApproximateVertexCount = int64(Resolution.X) * Resolution.Y;
+	ApproximateTriangleCount = Quads * 2;
+	ApproximateMeshBufferMiB = double(ApproximateVertexCount * 32 + Quads * 24) / (1024.0 * 1024.0);
+	GeometryEstimateStatus = TEXT("Full source grid before mesh cleanup. Buffer estimate excludes bake/scratch/collision memory.");
+}
+#endif
 
 int32 UGPUTessellationComponent::GetVertexCount() const
 {
@@ -937,7 +989,7 @@ int32 UGPUTessellationComponent::GetVertexCount() const
 int32 UGPUTessellationComponent::GetTriangleCount() const
 {
 	FIntPoint Res = CalculateGridResolution();
-	return (Res.X - 1) * (Res.Y - 1) * 2;
+	return Res.X > 0 && Res.Y > 0 ? (Res.X - 1) * (Res.Y - 1) * 2 : 0;
 }
 
 bool UGPUTessellationComponent::ProjectWorldToTessellationUV(const FVector& WorldPosition, FVector2D& OutUV, FVector& OutLocalPosition) const
@@ -1565,7 +1617,7 @@ int32 UGPUTessellationComponent::GetVertexPerfectCollisionReadbackMaxResolution(
 bool UGPUTessellationComponent::IsPatchBasedLODMode(EGPUTessellationLODMode LODMode) const
 {
 	return LODMode == EGPUTessellationLODMode::DistanceBasedPatches ||
-		LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree;
+		(LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced);
 }
 
 int32 UGPUTessellationComponent::CalculateFullPatchMeshTessellationFactor(const FGPUTessellationSettings& EffectiveSettings, int32 FullMeshCapValue) const
@@ -1751,6 +1803,23 @@ bool UGPUTessellationComponent::BuildBakeMeshData(FGPUTessellatedMeshData& OutMe
 
 	FGPUTessellationSettings EffectiveSettings = GetEffectiveTessellationSettings();
 	const EGPUTessellationLODMode LODMode = EffectiveSettings.LODMode;
+	if (IsCDLODTessellationMode(LODMode))
+	{
+		if (bBakeMeshUseCurrentVisualLOD && !bBakeMeshFullPatchMesh)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("GPU CDLOD: baking the current camera-dependent geomorph is not supported. Disable Use Current Visual LOD to bake the source heightfield."));
+			return false;
+		}
+		EffectiveSettings.LODMode = EGPUTessellationLODMode::Disabled;
+		EffectiveSettings.TessellationFactor = GetCDLODGridQuads(EffectiveSettings) / 4;
+		if (bBakeMeshFullPatchMesh && LODMode == EGPUTessellationLODMode::CDLODPatches)
+		{
+			const int32 Roots = FMath::Max(FMath::Clamp(EffectiveSettings.QuadtreeRootTileCountX, 1, 8), FMath::Clamp(EffectiveSettings.QuadtreeRootTileCountY, 1, 8));
+			const int32 Factor = EffectiveSettings.TessellationFactor * Roots * (1 << FMath::Clamp(EffectiveSettings.QuadtreeMaxDepth, 0, 8));
+			EffectiveSettings.TessellationFactor = FMath::Clamp(Factor, 1, FMath::Clamp(BakeFullPatchMeshTessellationCap, 1, 1024));
+		}
+		return AppendGPUReadbackBakeMeshData(OutMeshData, EffectiveSettings, CameraPosition, FIntVector4(1, 1, 1, 1), 4097);
+	}
 
 	if (bBakeMeshFullPatchMesh && IsPatchBasedLODMode(LODMode))
 	{
@@ -1769,12 +1838,12 @@ bool UGPUTessellationComponent::BuildBakeMeshData(FGPUTessellatedMeshData& OutMe
 			GetVertexPerfectCollisionReadbackMaxResolution(FullMeshTessellationFactor));
 	}
 
-	if (bBakeMeshUseCurrentVisualLOD && (LODMode == EGPUTessellationLODMode::DistanceBasedPatches || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree))
+	if (bBakeMeshUseCurrentVisualLOD && (LODMode == EGPUTessellationLODMode::DistanceBasedPatches || (LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced)))
 	{
 		TArray<FGPUTessellationPatchInfo> PatchState;
 		FGPUTessellationMeshBuilder MeshBuilder;
 		const FMatrix LocalToWorld = GetComponentTransform().ToMatrixWithScale();
-		if (LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree)
+		if ((LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced))
 		{
 			MeshBuilder.CalculateQuadtreePatchState(
 				EffectiveSettings,
@@ -1836,16 +1905,28 @@ bool UGPUTessellationComponent::BuildBakeMeshData(FGPUTessellatedMeshData& OutMe
 
 	FGPUTessellationSettings BakeSettings = EffectiveSettings;
 	BakeSettings.LODMode = EGPUTessellationLODMode::Disabled;
-	BakeSettings.TessellationFactor = FMath::Clamp(BakeTessellationFactor, 1, 1024);
+	BakeSettings.TessellationFactor = LODMode == EGPUTessellationLODMode::Disabled
+		? BakeTessellationFactor : FMath::Clamp(BakeTessellationFactor, 1, 1024);
 	BakeSettings.UVOffset = FVector2f::ZeroVector;
 	BakeSettings.UVScale = FVector2f(1.0f, 1.0f);
 
+	int32 ReadbackMaxResolution = GetVertexPerfectCollisionReadbackMaxResolution(BakeSettings.TessellationFactor);
+	if (LODMode == EGPUTessellationLODMode::Disabled)
+	{
+		FIntPoint BakeResolution;
+		if (!FGPUTessellationMeshBuilder::TryCalculateGridResolution(BakeSettings.TessellationFactor, BakeResolution))
+		{
+			UE_LOG(LogTemp, Error, TEXT("GPU Tessellation: bake factor %d exceeds buffer/addressing limits."), BakeSettings.TessellationFactor);
+			return false;
+		}
+		ReadbackMaxResolution = BakeResolution.X;
+	}
 	return AppendGPUReadbackBakeMeshData(
 		OutMeshData,
 		BakeSettings,
 		CameraPosition,
 		FIntVector4(1, 1, 1, 1),
-		GetVertexPerfectCollisionReadbackMaxResolution(BakeSettings.TessellationFactor));
+		ReadbackMaxResolution);
 }
 #endif
 
@@ -1867,12 +1948,13 @@ bool UGPUTessellationComponent::BuildVisualLODMatchedVertexPerfectCollisionMeshD
 
 	FGPUTessellationSettings EffectiveSettings = GetEffectiveTessellationSettings();
 	const EGPUTessellationLODMode LODMode = EffectiveSettings.LODMode;
-	if (LODMode == EGPUTessellationLODMode::DistanceBasedPatches || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree)
+	if (IsCDLODTessellationMode(LODMode)) { return false; } // Source-heightfield collision remains available.
+	if (LODMode == EGPUTessellationLODMode::DistanceBasedPatches || (LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced))
 	{
 		TArray<FGPUTessellationPatchInfo> PatchState;
 		FGPUTessellationMeshBuilder MeshBuilder;
 		const FMatrix LocalToWorld = GetComponentTransform().ToMatrixWithScale();
-		if (LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree)
+		if ((LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced))
 		{
 			MeshBuilder.CalculateQuadtreePatchState(
 				EffectiveSettings,
@@ -1962,6 +2044,7 @@ uint32 UGPUTessellationComponent::CalculateVertexPerfectCollisionVisualLODSignat
 			break;
 
 		case EGPUTessellationLODMode::DistanceBasedQuadtree:
+		case EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced:
 			if (bUseFullPatchMeshCollision)
 			{
 				Signature = HashCombine(Signature, GetTypeHash(CalculateFullPatchMeshCollisionTessellationFactor(EffectiveSettings)));
@@ -2969,21 +3052,10 @@ void UGPUTessellationComponent::MarkRenderStateDirty()
 
 FIntPoint UGPUTessellationComponent::CalculateGridResolution() const
 {
-	// Calculate resolution based on tessellation factor
-	// When LOD is enabled, use the calculated LOD factor; otherwise use user's TessellationFactor
-	int32 EffectiveTessellationFactor = (TessellationSettings.LODMode != EGPUTessellationLODMode::Disabled) 
-		? LastAppliedTessFactor 
-		: ApplyGeometrySubdivisionMultiplier(TessellationSettings.TessellationFactor);
-	
-	int32 Resolution = EffectiveTessellationFactor * 4;
-	// Mirror the cap used by FGPUTessellationMeshBuilder::CalculateResolution (single-mesh path).
-	// Visual subdivision can push the effective factor beyond the base 512 UI cap.
-	Resolution = FMath::Clamp(Resolution, 4, 4096);
-	
-	// Make it a multiple of 8 for better compute shader performance
-	Resolution = FMath::DivideAndRoundUp(Resolution, 8) * 8;
-	
-	CurrentResolution = FIntPoint(Resolution, Resolution);
+	if (IsCDLODTessellationMode(TessellationSettings.LODMode)) { return FIntPoint(GetCDLODGridQuads(TessellationSettings) + 1); }
+	const bool bFixedResolution = TessellationSettings.LODMode == EGPUTessellationLODMode::Disabled;
+	const int32 Factor = bFixedResolution ? GetEffectiveTessellationSettings().TessellationFactor : LastAppliedTessFactor;
+	FGPUTessellationMeshBuilder::TryCalculateGridResolution(Factor, CurrentResolution, bFixedResolution ? 0 : 4097);
 	return CurrentResolution;
 }
 
@@ -3521,6 +3593,7 @@ void UGPUTessellationComponent::UpdateQuadtreeLOD(float DeltaTime)
 
 void UGPUTessellationComponent::SendRenderDynamicData_Concurrent()
 {
+	if (IsCDLODTessellationMode(TessellationSettings.LODMode)) { return; }
 	// Send camera position to scene proxy for patch regeneration or persistent state update.
 	// This follows the Unreal pattern used by other dynamic mesh components
 	

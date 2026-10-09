@@ -14,6 +14,7 @@
 =============================================================================*/
 
 #include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
 
 // Parameters
 uint ResolutionX;
@@ -39,7 +40,7 @@ RWStructuredBuffer<float2> OutputUVs;
 
 /**
  * Main compute shader entry point
- * Generates a uniform grid of vertices using LINEAR 1D dispatch.
+ * Generates a uniform grid of vertices using linear indexing and wrapped dispatch groups.
  * Each thread covers exactly one vertex slot - every index in [0, ResX*ResY) is reached.
  *
  * NOTE: this used to be a 2D dispatch (8x8) using x/y thread coords with two-axis
@@ -47,12 +48,12 @@ RWStructuredBuffer<float2> OutputUVs;
  * (last X, last Y) silently failed to write any of its 3 UAVs (position/normal/UV),
  * leaving the corner vertex at the buffer's cleared value (0,0,0) - visible in lit
  * mode as a vertex collapsed to the pivot. Linear dispatch matches displacement/normal
- * passes and eliminates the issue.
+ * passes and eliminates the issue. Groups can wrap into Y/Z without changing that indexing.
  */
 [numthreads(THREADGROUP_SIZE, 1, 1)]
-void GenerateVertices(uint3 ThreadId : SV_DispatchThreadID)
+void GenerateVertices(uint3 GroupId : SV_GroupID, uint GroupThreadIndex : SV_GroupIndex)
 {
-	uint VertexIndex = ThreadId.x;
+	uint VertexIndex = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, THREADGROUP_SIZE);
 	uint TotalVerts = ResolutionX * ResolutionY;
 
 	// Single linear bounds check

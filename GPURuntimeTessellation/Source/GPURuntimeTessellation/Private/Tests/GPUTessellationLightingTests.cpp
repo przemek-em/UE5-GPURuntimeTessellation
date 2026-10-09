@@ -19,6 +19,7 @@
 #include "GPUTessellationMeshBuilder.h"
 #include "RHIGPUReadback.h"
 #include "Misc/ScopedCVar.h"
+#include "Kismet/KismetRenderingLibrary.h"
 
 namespace
 {
@@ -132,6 +133,12 @@ bool FGPUTessellationNormalTransformTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Capture uses the plain test material"), BaseColor.Equals(FVector(1), 0.01));
 		Readback.Capture->CaptureSource = SCS_Normal;
 		const FVector Expected = FVector(-0.25 / Scale.X, -0.125 / Scale.Y, 1.0 / Scale.Z).GetSafeNormal();
+		for (auto LODMode : { EGPUTessellationLODMode::Disabled, EGPUTessellationLODMode::CDLODSingleGrid, EGPUTessellationLODMode::CDLODPatches })
+		{
+		Settings.LODMode = LODMode;
+		Settings.CDLODGridQuads = 16;
+		Settings.QuadtreeMaxDepth = 2;
+		Settings.QuadtreeMaxVisibleLeaves = 16;
 		for (EGPUTessellationNormalMethod Mode : { EGPUTessellationNormalMethod::FiniteDifference,
 			EGPUTessellationNormalMethod::GeometryBased, EGPUTessellationNormalMethod::FromHeightTexture })
 		{
@@ -139,6 +146,7 @@ bool FGPUTessellationNormalTransformTest::RunTest(const FString& Parameters)
 			Component->UpdateSettings(Settings);
 			const FVector Actual = Readback.ReadCenter().GetSafeNormal();
 			TestTrue(FString::Printf(TEXT("Mode %d scaled normal: expected %s, actual %s"), int32(Mode), *Expected.ToString(), *Actual.ToString()), Actual.Equals(Expected, 0.015));
+		}
 		}
 	}
 	Actor->Destroy();
@@ -417,6 +425,23 @@ bool FGPUTessellationOffscreenShadowTest::RunTest(const FString& Parameters)
 		const FVector ShadowDisabled = Readback.ReadCenter();
 		TestTrue(TEXT("Disabling Cast Shadow also works with patch culling disabled"), ShadowDisabled.Equals(Lit, FMath::Max(0.001, Lit.GetMax() * 0.02)));
 		Caster->SetCastShadow(true);
+		for (auto Mode : { EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced, EGPUTessellationLODMode::CDLODPatches, EGPUTessellationLODMode::CDLODSingleGrid })
+		{
+			FGPUTessellationSettings NewSettings = Settings;
+			NewSettings.LODMode = Mode;
+			NewSettings.CDLODGridQuads = 8;
+			NewSettings.QuadtreeMaxDepth = 2;
+			NewSettings.QuadtreeMaxVisibleLeaves = 16;
+			NewSettings.QuadtreeLevels = { EGPUTessellationPatchLevel::Patch_4 };
+			NewSettings.bEnableQuadtreeCulling = true;
+			Caster->UpdateSettings(NewSettings);
+			const FVector NewShadow = Readback.ReadCenter();
+			TestTrue(FString::Printf(TEXT("LOD mode %d casts an offscreen shadow"), int32(Mode)), NewShadow.GetMax() < Lit.GetMax() * .15);
+			Caster->SetCastShadow(false);
+			TestTrue(TEXT("New mode obeys Cast Shadow"), Readback.ReadCenter().Equals(Lit, .003));
+			Caster->SetCastShadow(true);
+		}
+		Caster->UpdateSettings(Settings);
 		if (bVirtualShadowMaps)
 		{
 			Light->SetDynamicShadowDistanceMovableLight(10);
@@ -434,6 +459,60 @@ bool FGPUTessellationOffscreenShadowTest::RunTest(const FString& Parameters)
 	Ridge->Destroy();
 	Ground->Destroy();
 	FlushRenderingCommands();
+	return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FGPUCDLODDepthTest, "GPURuntimeTessellation.Renderer.CDLODDepth",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FGPUCDLODDepthTest::RunTest(const FString& Parameters)
+{
+	if (GUsingNullRHI || GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5) { AddWarning(TEXT("Requires a real SM5+ RHI.")); return true; }
+	UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+	if (!TestNotNull(TEXT("Editor world"), World)) { return false; }
+	TStrongObjectPtr<UTextureRenderTarget2D> Heightmap(NewObject<UTextureRenderTarget2D>());
+	Heightmap->InitCustomFormat(8, 8, PF_R32_FLOAT, true);
+	Heightmap->UpdateResourceImmediate(true);
+	UKismetRenderingLibrary::ClearRenderTarget2D(World, Heightmap.Get(), FLinearColor(.5f, 0, 0, 1));
+	AGPUTessellationActor* Actor = World->SpawnActor<AGPUTessellationActor>();
+	Actor->SetFlags(RF_Transient);
+	UGPUTessellationComponent* Component = Actor->GetTessellationComponent();
+	Component->CollisionMode = EGPUTessellationCollisionMode::Disabled;
+	Component->RenderTargetUpdateFPS = 0;
+	Component->SetDisplacementTexture(Heightmap.Get());
+	FGPUTessellationSettings Settings;
+	Settings.PlaneSizeX = Settings.PlaneSizeY = 100;
+	Settings.DisplacementIntensity = 100; Settings.DisplacementOffset = 10;
+	Settings.bUseSineWaveDisplacement = false;
+	Settings.CDLODGridQuads = 8;
+	Settings.CDLODNearDistance = 100;
+	Settings.QuadtreeMaxDepth = 2;
+	Settings.QuadtreeMaxVisibleLeaves = 16;
+	{
+		FLightingCapture Readback(Actor, SCS_SceneDepth);
+		Readback.Capture->ShowOnlyComponent(Component);
+		Readback.Capture->SetWorldLocationAndRotation(FVector(0, 0, 200), FRotator(-90, 0, 0));
+		Readback.Capture->FOVAngle = 20;
+		for (auto Mode : { EGPUTessellationLODMode::CDLODPatches, EGPUTessellationLODMode::CDLODSingleGrid })
+		{
+			Settings.LODMode = Mode; Component->UpdateSettings(Settings);
+			Component->TickComponent(.033f, LEVELTICK_All, nullptr); // Observe the initial RHI before testing content-only updates.
+			const double Depth = Readback.ReadCenter().X;
+			TestTrue(FString::Printf(TEXT("CDLOD mode %d depth includes shader height and offset: %.3f"), int32(Mode), Depth), FMath::IsNearlyEqual(Depth, 140.0, .3));
+			Actor->SetActorLocation(FVector(0, 0, 25));
+			TestTrue(TEXT("Position-only depth follows the component transform"), FMath::IsNearlyEqual(Readback.ReadCenter().X, 115.0, .3));
+			Actor->SetActorLocation(FVector::ZeroVector);
+			// Establish texture residency and flush the restored transform before the content-only check.
+			// First observation of a valid texture RHI legitimately rebuilds the proxy.
+			Component->TickComponent(.033f, LEVELTICK_All, nullptr);
+			Readback.ReadCenter();
+			const FPrimitiveSceneProxy* Proxy = Component->GetSceneProxy();
+			UKismetRenderingLibrary::ClearRenderTarget2D(World, Heightmap.Get(), FLinearColor(.75f, 0, 0, 1));
+			Component->TickComponent(.033f, LEVELTICK_All, nullptr);
+			TestTrue(TEXT("Height changes in a render target reach CDLOD without rebuilding geometry"), FMath::IsNearlyEqual(Readback.ReadCenter().X, 115.0, .3));
+			TestTrue(TEXT("Content-only render-target changes retain the CDLOD proxy"), Component->GetSceneProxy() == Proxy);
+			UKismetRenderingLibrary::ClearRenderTarget2D(World, Heightmap.Get(), FLinearColor(.5f, 0, 0, 1));
+		}
+	}
+	Actor->Destroy(); FlushRenderingCommands();
 	return true;
 }
 #endif

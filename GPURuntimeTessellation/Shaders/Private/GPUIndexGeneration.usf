@@ -15,6 +15,7 @@
 =============================================================================*/
 
 #include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
 
 // Parameters
 uint ResolutionX;
@@ -93,7 +94,7 @@ void WriteTriangle(uint IndexOffset, uint A, uint B, uint C)
 
 /**
  * Main compute shader entry point
- * One thread per quad - LINEAR 1D dispatch.
+ * One thread per quad - linear indexing with dispatch groups wrapped into Y/Z as needed.
  *
  * NOTE: this used to be a 2D dispatch (8x8) with two-axis bounds checks. That
  * triggered the same driver/compiler edge case that broke vertex generation:
@@ -104,10 +105,10 @@ void WriteTriangle(uint IndexOffset, uint A, uint B, uint C)
  * itself - the user-visible "opposite corner is bugged" symptom. Linear 1D
  * dispatch with a single bounds check guarantees every quad is written.
  */
-[numthreads(64, 1, 1)]
-void GenerateIndices(uint3 ThreadId : SV_DispatchThreadID)
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void GenerateIndices(uint3 GroupId : SV_GroupID, uint GroupThreadIndex : SV_GroupIndex)
 {
-	uint QuadIndex = ThreadId.x;
+	uint QuadIndex = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, THREADGROUP_SIZE);
 
 	// Total quad count: (ResX-1) * (ResY-1)
 	uint QuadsX = (ResolutionX > 0) ? (ResolutionX - 1) : 0;

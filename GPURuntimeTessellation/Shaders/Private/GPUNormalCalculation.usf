@@ -26,6 +26,7 @@
 =============================================================================*/
 
 #include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
 
 // Parameters
 uint NormalCalculationMethod; // 0=Disabled, 1=FiniteDiff, 2=GeometryBased, 3=Hybrid, 4=FromNormalMap, 5=GeometryHeightTextureBlend, 6=FromHeightTexture
@@ -471,9 +472,9 @@ float3 ApplyHeightTextureNormalStrength(float3 HeightNormal)
  * One thread per vertex
  */
 [numthreads(THREADGROUP_SIZE, 1, 1)]
-void CalculateNormals(uint3 ThreadId : SV_DispatchThreadID)
+void CalculateNormals(uint3 GroupId : SV_GroupID, uint GroupThreadIndex : SV_GroupIndex)
 {
-	uint VertexIndex = ThreadId.x;
+	uint VertexIndex = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, THREADGROUP_SIZE);
 	
 	if (VertexIndex >= VertexCount)
 		return;

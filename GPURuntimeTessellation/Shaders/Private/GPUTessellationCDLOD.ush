@@ -1,0 +1,83 @@
+// Licensed under the MIT License. See LICENSE file in the project root.
+#ifndef GPU_TESSELLATION_CDLOD
+#define GPU_TESSELLATION_CDLOD
+uint bUseCDLOD;
+float4 CDLODPatch;
+float4 CDLODGrid;
+float4 CDLODDistance;
+float3 CDLODCameraLocal;
+uint CDLODSurfaceFlags;
+float CDLODNormalIntensity;
+
+float SampleCDLODHeight(float2 UV)
+{
+	float Value = 0;
+	if ((CDLODSurfaceFlags & 4u) != 0u)
+	{
+		Value = sin(UV.x * 10) * sin(UV.y * 10) * .5 + .5;
+	}
+	else
+	{
+		uint Width, Height;
+		HeightNormalTexture.GetDimensions(Width, Height);
+		float2 Coordinate = saturate(UV) * float2(Width, Height) - .5;
+		int2 Base = int2(floor(Coordinate));
+		float2 Blend = frac(Coordinate);
+		int2 Max = int2(Width, Height) - 1;
+		float A = lerp(HeightNormalTexture.Load(int3(clamp(Base, 0, Max), 0)), HeightNormalTexture.Load(int3(clamp(Base + int2(1, 0), 0, Max), 0)), Blend.x);
+		float B = lerp(HeightNormalTexture.Load(int3(clamp(Base + int2(0, 1), 0, Max), 0)), HeightNormalTexture.Load(int3(clamp(Base + int2(1, 1), 0, Max), 0)), Blend.x);
+		Value = lerp(A, B, Blend.y);
+	}
+	Value *= HeightNormalDisplacementIntensity;
+	if (bHasHeightNormalSubtractTexture != 0u && (CDLODSurfaceFlags & 4u) == 0u)
+	{
+		Value *= 1 - HeightNormalSubtractTexture.SampleLevel(HeightNormalSubtractSampler, saturate(UV), 0).r;
+	}
+	return Value + CDLODDistance.w;
+}
+
+float3 CDLODLocalPosition(float2 UV)
+{
+	return float3((UV - .5) * float2(HeightNormalPlaneSizeX, HeightNormalPlaneSizeY), SampleCDLODHeight(UV));
+}
+
+// Each stage uses the same global lattice. Re-evaluate height/distance after a completed
+// stage so descendants agree with a parent even when a patch spans several distance bands.
+void EvaluateCDLODVertex(float2 GridUV, float3x3 LocalToWorld, out float3 Position, out float2 UV, out float3 Normal)
+{
+	float2 OriginalUV = CDLODPatch.xy + GridUV * CDLODPatch.zw;
+	UV = OriginalUV;
+	float2 Step = CDLODPatch.zw / CDLODGrid.x;
+	float2 NormalStep = Step;
+	Position = CDLODLocalPosition(UV);
+	uint EdgeMask = (uint)CDLODGrid.w;
+	bool ForceEdge = ((EdgeMask & 1u) && GridUV.x < 1.e-5) || ((EdgeMask & 2u) && GridUV.x > 1 - 1.e-5) ||
+		((EdgeMask & 4u) && GridUV.y < 1.e-5) || ((EdgeMask & 8u) && GridUV.y > 1 - 1.e-5);
+	float End = CDLODDistance.x * pow(CDLODDistance.y, CDLODGrid.y);
+	for (uint Level = (uint)CDLODGrid.y; Level < (uint)CDLODGrid.z; ++Level)
+	{
+		float PreviousEnd = Level == 0u ? 0 : End / CDLODDistance.y;
+		float Start = lerp(PreviousEnd, End, CDLODDistance.z);
+		float Distance = length(mul(Position - CDLODCameraLocal, LocalToWorld));
+		float Morph = saturate((Distance - Start) / max(End - Start, 1.e-4));
+		if (ForceEdge && Level == (uint)CDLODGrid.y) { Morph = 1; }
+		float2 ParentStep = Step * 2;
+		float2 ParentUV = min(floor(OriginalUV / ParentStep + 1.e-4) * ParentStep, 1);
+		UV = lerp(UV, ParentUV, Morph);
+		Position = CDLODLocalPosition(UV); // Height must follow morphed XY, not the old sample.
+		NormalStep = lerp(NormalStep, ParentStep, Morph);
+		Step = ParentStep;
+		End *= CDLODDistance.y;
+	}
+	Normal = float3(0, 0, 1);
+	if ((CDLODSurfaceFlags & 1u) == 0u)
+	{
+		float2 MinUV = max(UV - NormalStep, 0), MaxUV = min(UV + NormalStep, 1);
+		float HX = SampleCDLODHeight(float2(MaxUV.x, UV.y)) - SampleCDLODHeight(float2(MinUV.x, UV.y));
+		float HY = SampleCDLODHeight(float2(UV.x, MaxUV.y)) - SampleCDLODHeight(float2(UV.x, MinUV.y));
+		float2 Span = max((MaxUV - MinUV) * float2(HeightNormalPlaneSizeX, HeightNormalPlaneSizeY), 1.e-5);
+		Normal = normalize(float3(-float2(HX, HY) / Span * max(CDLODNormalIntensity, 0), 1));
+	}
+	if ((CDLODSurfaceFlags & 2u) != 0u) { Normal = -Normal; }
+}
+#endif

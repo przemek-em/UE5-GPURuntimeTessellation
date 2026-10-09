@@ -37,6 +37,8 @@ SamplerState HeightNormalTextureSampler;
 Texture2D HeightNormalSubtractTexture;
 SamplerState HeightNormalSubtractSampler;
 
+#include "/Plugin/GPURuntimeTessellation/Private/GPUTessellationCDLOD.ush"
+
 struct FVertexFactoryInput
 {
 	uint VertexId : SV_VertexID;
@@ -101,6 +103,11 @@ FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput In
 	Intermediates.UV = UVBuffer[Input.VertexId];
 	Intermediates.SceneData = VF_GPUSCENE_GET_INTERMEDIATES(Input);
 	Intermediates.SceneData.InstanceIdLoadIndex = GetGPUTessellationInstanceIdLoadIndex(Input);
+	if (bUseCDLOD != 0u)
+	{
+		float2 GridUV = Intermediates.UV;
+		EvaluateCDLODVertex(GridUV, DFToFloat3x3(Intermediates.SceneData.InstanceData.LocalToWorld), Intermediates.Position, Intermediates.UV, Intermediates.Normal);
+	}
 	
 	float3 Normal = Intermediates.Normal;
 	float3 Tangent = float3(1, 0, 0);
@@ -236,6 +243,7 @@ float3 CalculateHeightTexturePixelNormal(float2 UV)
 void BuildHeightTextureTangentToWorld(float2 UV, uint PrimitiveId, out float3 TangentToWorld0, out float4 TangentToWorld2)
 {
 	float3 Normal = CalculateHeightTexturePixelNormal(UV);
+	if (bUseCDLOD != 0u && (CDLODSurfaceFlags & 2u) != 0u) { Normal = -Normal; }
 	float3 Tangent = float3(1, 0, 0);
 	Tangent = Tangent - Normal * dot(Normal, Tangent);
 	float TangentLength = length(Tangent);
@@ -487,6 +495,12 @@ float4 VertexFactoryGetWorldPosition(FPositionOnlyVertexFactoryInput Input)
 {
 	FSceneDataIntermediates SceneData = VF_GPUSCENE_GET_INTERMEDIATES(Input);
 	float3 LocalPos = PositionBuffer[Input.VertexId];
+	if (bUseCDLOD != 0u)
+	{
+		float2 UV;
+		float3 Normal;
+		EvaluateCDLODVertex(UVBuffer[Input.VertexId], DFToFloat3x3(SceneData.InstanceData.LocalToWorld), LocalPos, UV, Normal);
+	}
 	return TransformLocalToTranslatedWorld(LocalPos, SceneData.InstanceData.LocalToWorld);
 }
 
@@ -494,6 +508,12 @@ float3 VertexFactoryGetWorldNormal(FPositionAndNormalOnlyVertexFactoryInput Inpu
 {
 	FSceneDataIntermediates SceneData = VF_GPUSCENE_GET_INTERMEDIATES(Input);
 	float3 LocalNormal = SafeNormalizeUpVector(NormalBuffer[Input.VertexId]);
+	if (bUseCDLOD != 0u)
+	{
+		float3 Position;
+		float2 UV;
+		EvaluateCDLODVertex(UVBuffer[Input.VertexId], DFToFloat3x3(SceneData.InstanceData.LocalToWorld), Position, UV, LocalNormal);
+	}
 	return TransformGPUTessellationNormal(LocalNormal, SceneData.InstanceData.WorldToLocal);
 }
 

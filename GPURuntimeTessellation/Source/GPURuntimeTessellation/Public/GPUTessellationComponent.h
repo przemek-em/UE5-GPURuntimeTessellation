@@ -71,7 +71,7 @@ enum class EGPUTessellationNormalMethod : uint8
 
 /**
  * LOD modes for dynamic tessellation
- * Compute shader generates fixed-resolution meshes, so LOD works by regenerating mesh at different resolutions
+ * Compute modes regenerate meshes; CDLOD modes share a grid and morph in the vertex shader.
  */
 UENUM(BlueprintType)
 enum class EGPUTessellationLODMode : uint8
@@ -81,7 +81,11 @@ enum class EGPUTessellationLODMode : uint8
 	DistanceBasedDiscrete UMETA(DisplayName = "Distance-Based LOD (Discrete Levels)"),
 	DistanceBasedPatches UMETA(DisplayName = "Spatial Patches (Per-Tile LOD)"),
 	DensityTexture UMETA(DisplayName = "Density Texture Based - WIP"),
-	DistanceBasedQuadtree UMETA(DisplayName = "Quadtree Patches (Experimental GPU LOD Target)")
+	// Keep this name/value unchanged so existing assets retain their selection behavior.
+	DistanceBasedQuadtree UMETA(DisplayName = "Quadtree Patches (Legacy)"),
+	DistanceBasedQuadtreeBalanced UMETA(DisplayName = "Quadtree Patches (Balanced)"),
+	CDLODPatches UMETA(DisplayName = "CDLOD Patches (Geomorphing)"),
+	CDLODSingleGrid UMETA(DisplayName = "CDLOD Single Grid (Fixed Topology Geomorphing)")
 };
 
 /**
@@ -280,9 +284,10 @@ struct FGPUTessellationSettings
 	 *  Recommended values are powers of two (8, 16, 32, 64, 128, 256, 512). Non-pow2 values
 	 *  are accepted but adjacent LOD/patch tiles only stitch crack-free when their factors
 	 *  differ by a power of two (e.g. 32<->64). Visual subdivision can multiply the effective
-	 *  render factor above this base value, with protected caps in the mesh builder.
+	 *  render factor above this base value. Fixed resolution has no preset factor cap;
+	 *  available memory and the RHI buffer/addressing limits still apply.
 	 */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tessellation", meta = (ClampMin = "1", ClampMax = "512", UIMin = "1", UIMax = "512", EditCondition = "LODMode == EGPUTessellationLODMode::Disabled", EditConditionHides))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tessellation", meta = (ClampMin = "1", UIMin = "1", EditCondition = "LODMode == EGPUTessellationLODMode::Disabled", EditConditionHides))
 	int32 TessellationFactor = 16;
 
 	/** Uniformly multiply generated render tessellation before displacement. This is not height-adaptive; it does not refine only mountain peaks or sharp height features. */
@@ -375,23 +380,23 @@ struct FGPUTessellationSettings
 	// ============ Quadtree LOD Settings (Experimental) ============
 
 	/** Root quadtree tiles in X before recursive subdivision. Keep low until the GPU-compacted path exists. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (ClampMin = "1", ClampMax = "8", UIMin = "1", UIMax = "4", EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree", EditConditionHides))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (ClampMin = "1", ClampMax = "8", UIMin = "1", UIMax = "4", EditCondition = "(LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced || LODMode == EGPUTessellationLODMode::CDLODPatches)", EditConditionHides))
 	int32 QuadtreeRootTileCountX = 1;
 
 	/** Root quadtree tiles in Y before recursive subdivision. Keep low until the GPU-compacted path exists. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (ClampMin = "1", ClampMax = "8", UIMin = "1", UIMax = "4", EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree", EditConditionHides))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (ClampMin = "1", ClampMax = "8", UIMin = "1", UIMax = "4", EditCondition = "(LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced || LODMode == EGPUTessellationLODMode::CDLODPatches)", EditConditionHides))
 	int32 QuadtreeRootTileCountY = 1;
 
-	/** Maximum recursive subdivision depth for the prototype quadtree leaf generator. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (ClampMin = "0", ClampMax = "8", UIMin = "0", UIMax = "6", EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree", EditConditionHides))
+	/** Maximum subdivision depth for quadtree/CDLOD patch selection. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (ClampMin = "0", ClampMax = "8", UIMin = "0", UIMax = "6", EditCondition = "(LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced || LODMode == EGPUTessellationLODMode::CDLODPatches)", EditConditionHides))
 	int32 QuadtreeMaxDepth = 4;
 
-	/** Safety cap for prototype quadtree leaves rendered through CPU mesh-batch submission. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (ClampMin = "1", ClampMax = "2048", UIMin = "16", UIMax = "512", EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree", EditConditionHides))
+	/** Total selected leaf budget. Balanced/CDLOD selection reserves every root, even when this cap is smaller than the root count. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (ClampMin = "1", ClampMax = "2048", UIMin = "16", UIMax = "512", EditCondition = "(LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced || LODMode == EGPUTessellationLODMode::CDLODPatches)", EditConditionHides))
 	int32 QuadtreeMaxVisibleLeaves = 256;
 
 	/** Quadtree tessellation levels from closest to farthest. The level index also drives target subdivision depth. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree", EditConditionHides))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (EditCondition = "(LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced)", EditConditionHides))
 	TArray<EGPUTessellationPatchLevel> QuadtreeLevels = {
 		EGPUTessellationPatchLevel::Patch_64,
 		EGPUTessellationPatchLevel::Patch_32,
@@ -401,24 +406,44 @@ struct FGPUTessellationSettings
 	};
 
 	/** Quadtree distance thresholds from closest to farthest. Closer buckets subdivide deeper. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree", EditConditionHides))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (EditCondition = "(LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced)", EditConditionHides))
 	TArray<float> QuadtreeDistances = { 2000.0f, 5000.0f, 10000.0f, 20000.0f, 40000.0f };
 
 	/** Enable per-view frustum culling for generated quadtree leaves. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree", EditConditionHides))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree", meta = (EditCondition = "(LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced || LODMode == EGPUTessellationLODMode::CDLODPatches)", EditConditionHides))
 	bool bEnableQuadtreeCulling = true;
 
 	/** Critical: collapse high-density quadtree leaf edge indices toward lower-density neighbor edges to hide T-junction cracks. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree|Critical", meta = (EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree", EditConditionHides))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree|Critical", meta = (EditCondition = "(LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced)", EditConditionHides))
 	bool bEnableQuadtreeEdgeStitching = true;
 
-	/** Critical: split coarse quadtree leaves near much deeper neighbors so visible adjacent leaves differ by at most one depth level. */
+	/** Legacy only: split coarse leaves near deeper neighbors. Balanced/CDLOD selection always enforces one-level adjacency. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree|Critical", meta = (EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree", EditConditionHides))
 	bool bBalanceQuadtreeLeaves = true;
 
 	/** Safety cap for quadtree edge-collapse stitching. Lower values reduce rare long stitch triangles; higher values hide larger LOD jumps but can create very long triangles. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree|Critical", meta = (ClampMin = "1", ClampMax = "64", UIMin = "2", UIMax = "16", EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree && bEnableQuadtreeEdgeStitching", EditConditionHides))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|Quadtree|Critical", meta = (ClampMin = "1", ClampMax = "64", UIMin = "2", UIMax = "16", EditCondition = "(LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced) && bEnableQuadtreeEdgeStitching", EditConditionHides))
 	int32 QuadtreeMaxEdgeCollapseFactor = 8;
+
+	/** Power-of-two quads per CDLOD patch, or across the entire single grid. Rounded up at runtime. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|CDLOD", meta = (ClampMin = "8", ClampMax = "1024", EditCondition = "LODMode == EGPUTessellationLODMode::CDLODPatches || LODMode == EGPUTessellationLODMode::CDLODSingleGrid", EditConditionHides))
+	int32 CDLODGridQuads = 64;
+
+	/** World-space centimeters at which the finest grid has fully morphed into its parent. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|CDLOD", meta = (ClampMin = "1.0", EditCondition = "LODMode == EGPUTessellationLODMode::CDLODPatches || LODMode == EGPUTessellationLODMode::CDLODSingleGrid", EditConditionHides))
+	float CDLODNearDistance = 2000.0f;
+
+	/** Multiplier between successive world-space LOD ranges. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|CDLOD", meta = (ClampMin = "1.5", ClampMax = "4.0", EditCondition = "LODMode == EGPUTessellationLODMode::CDLODPatches || LODMode == EGPUTessellationLODMode::CDLODSingleGrid", EditConditionHides))
+	float CDLODDistanceRatio = 2.0f;
+
+	/** Start of morphing within each distance band, from 0 (early) to 0.95 (late). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|CDLOD", meta = (ClampMin = "0.0", ClampMax = "0.95", EditCondition = "LODMode == EGPUTessellationLODMode::CDLODPatches || LODMode == EGPUTessellationLODMode::CDLODSingleGrid", EditConditionHides))
+	float CDLODMorphStartRatio = 0.7f;
+
+	/** Number of nested coarsening stages for the single grid; does not reduce submitted triangles. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD|CDLOD", meta = (ClampMin = "0", ClampMax = "8", EditCondition = "LODMode == EGPUTessellationLODMode::CDLODSingleGrid", EditConditionHides))
+	int32 CDLODSingleGridLevels = 3;
 
 	/** Maximum tessellation factor at close range (LOD Mode only).
 	 *  Same grid math as TessellationFactor: vertex grid = (Factor*4 + 1) per axis.
@@ -450,7 +475,7 @@ struct FGPUTessellationSettings
 	float LODTransitionSpeed = 2.0f;
 
 	/** Hysteresis to prevent LOD oscillation (minimum difference before triggering regeneration) */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD", meta = (ClampMin = "0", ClampMax = "16", EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBased || LODMode == EGPUTessellationLODMode::DistanceBasedPatches || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree", EditConditionHides))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LOD", meta = (ClampMin = "0", ClampMax = "16", EditCondition = "LODMode == EGPUTessellationLODMode::DistanceBased || LODMode == EGPUTessellationLODMode::DistanceBasedPatches || (LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree || LODMode == EGPUTessellationLODMode::DistanceBasedQuadtreeBalanced)", EditConditionHides))
 	int32 LODHysteresis = 2;
 
 	/** Density texture for spatially-varying tessellation (R channel: 0=low detail, 1=high detail) */
@@ -629,6 +654,28 @@ public:
 	bool bShowPatchDebugVisualization = false;
 
 #if WITH_EDITORONLY_DATA
+	/** Cached visibility gate: editor conditions resolve fields on this class, not nested struct paths. */
+	UPROPERTY(Transient)
+	bool bShowFixedResolutionEstimates = true;
+
+	/** Fixed-resolution source triangles, including uniform subdivision and grid alignment.
+	 *  Matches the mesh bake input; excludes additional shadow/depth draws counted by stat RHI. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, Category = "GPU Tessellation|Bake", meta = (EditCondition = "bShowFixedResolutionEstimates", EditConditionHides))
+	int64 ApproximateTriangleCount = 0;
+
+	/** Vertices in the complete fixed-resolution grid, including its closing row and column. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, Category = "GPU Tessellation|Bake", meta = (EditCondition = "bShowFixedResolutionEstimates", EditConditionHides))
+	int64 ApproximateVertexCount = 0;
+
+	/** Estimated persistent GPU position/normal/UV/index buffers in MiB. Baking,
+	 *  scratch buffers, textures, collision, and replacement buffers require additional memory. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, Category = "GPU Tessellation|Bake", meta = (EditCondition = "bShowFixedResolutionEstimates", EditConditionHides))
+	double ApproximateMeshBufferMiB = 0.0;
+
+	/** Fixed-resolution estimate validity. Counts are zero if the request cannot be represented. */
+	UPROPERTY(VisibleAnywhere, Transient, Category = "GPU Tessellation|Bake", meta = (EditCondition = "bShowFixedResolutionEstimates", EditConditionHides))
+	FString GeometryEstimateStatus;
+
 	/** Content Browser folder for baked static mesh assets. Must be under /Game. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GPU Tessellation|Bake")
 	FString BakeAssetDirectory = TEXT("/Game/GPUTessellationBakes");
@@ -899,6 +946,10 @@ public:
 	void UpdateSettings(const FGPUTessellationSettings& NewSettings);
 
 #if WITH_EDITOR
+	/** Update fixed-resolution geometry estimates without generating or reading back a mesh. */
+	UFUNCTION(BlueprintCallable, CallInEditor, Category = "GPU Tessellation", meta = (DisplayName = "Refresh Geometry Estimates"))
+	void RefreshGeometryEstimates();
+
 	/** Bake the current GPU-generated tessellated geometry into a new Static Mesh asset. */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "GPU Tessellation", meta = (DisplayName = "Bake Current Tessellation To Static Mesh"))
 	void BakeCurrentTessellationToStaticMesh();

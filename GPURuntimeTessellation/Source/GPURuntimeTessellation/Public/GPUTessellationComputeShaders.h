@@ -90,13 +90,11 @@ public:
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		// Linear 1D dispatch (matches displacement/normal passes). Eliminates a 2D-dispatch
-		// driver/compiler edge case where the corner thread (last x, last y) failed to write
-		// any of its 3 UAVs (position/normal/UV), leaving the corner vertex slot at the
-		// cleared (0,0,0) value. With 1D dispatch every slot 0..VertexCount-1 gets one thread.
+		// Linear indexing with wrapped group IDs preserves closing-corner writes while
+		// respecting the RHI dispatch limit for high-density grids.
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE"), 64);
 		// Bump on shader edits to force DDC re-hash / recompile.
-		OutEnvironment.SetDefine(TEXT("GPU_TESS_SHADER_REV"), 10);
+		OutEnvironment.SetDefine(TEXT("GPU_TESS_SHADER_REV"), 11);
 	}
 };
 
@@ -185,7 +183,7 @@ public:
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE"), 64);
-		OutEnvironment.SetDefine(TEXT("GPU_TESS_SHADER_REV"), 8);
+		OutEnvironment.SetDefine(TEXT("GPU_TESS_SHADER_REV"), 9);
 	}
 };
 
@@ -272,7 +270,7 @@ public:
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE"), 64);
-		OutEnvironment.SetDefine(TEXT("GPU_TESS_SHADER_REV"), 7);
+		OutEnvironment.SetDefine(TEXT("GPU_TESS_SHADER_REV"), 8);
 	}
 };
 
@@ -303,11 +301,9 @@ public:
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		// Linear 1D dispatch (matches vertex/displacement/normal passes). 2D dispatch caused
-		// the corner thread to skip its 6 index writes, leaving degenerate triangles all
-		// referencing vertex 0 - visible as the bottom-left corner vertex collapsing.
+		// Linear quad indexing with wrapped group IDs, matching the other grid passes.
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE"), 64);
-		OutEnvironment.SetDefine(TEXT("GPU_TESS_SHADER_REV"), 11);
+		OutEnvironment.SetDefine(TEXT("GPU_TESS_SHADER_REV"), 12);
 	}
 };
 

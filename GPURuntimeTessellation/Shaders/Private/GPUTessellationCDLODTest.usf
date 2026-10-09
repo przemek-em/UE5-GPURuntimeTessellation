@@ -1,0 +1,26 @@
+// Licensed under the MIT License. See LICENSE file in the project root.
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+Texture2D<float> HeightNormalTexture;
+Texture2D<float4> HeightNormalSubtractTexture;
+SamplerState HeightNormalSubtractSampler;
+uint bHasHeightNormalSubtractTexture;
+float HeightNormalDisplacementIntensity;
+float HeightNormalPlaneSizeX;
+float HeightNormalPlaneSizeY;
+#include "GPUTessellationCDLOD.ush"
+float4x4 TestLocalToWorld;
+uint SampleCount;
+StructuredBuffer<float2> InputUVs;
+RWStructuredBuffer<float4> OutputSamples;
+[numthreads(64, 1, 1)]
+void MainCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (Id.x >= SampleCount) { return; }
+	float3 Position, Normal;
+	float2 UV;
+	EvaluateCDLODVertex(InputUVs[Id.x], (float3x3)TestLocalToWorld, Position, UV, Normal);
+	OutputSamples[Id.x * 3] = float4(Position, 1);
+	OutputSamples[Id.x * 3 + 1] = float4(UV, 0, 0);
+	OutputSamples[Id.x * 3 + 2] = float4(Normal, 0);
+}

@@ -237,6 +237,11 @@ public:
 	FGPUTessellationMeshBuilder();
 	~FGPUTessellationMeshBuilder();
 
+	/** Shared grid sizing for rendering, queries and baking. Zero cap means fixed resolution,
+	 *  with only buffer/addressing limits enforced. Returns false instead of overflowing or
+	 *  silently reducing an unrepresentable request. Does not reserve GPU memory. */
+	static bool TryCalculateGridResolution(int32 TessellationFactor, FIntPoint& OutResolution, int32 MaxResolution = 0);
+
 	/**
 	 * Execute the full tessellation pipeline on the GPU (CPU readback version)
 	 * 

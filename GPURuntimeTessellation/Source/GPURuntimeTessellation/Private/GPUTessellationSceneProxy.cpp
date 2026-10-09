@@ -1,6 +1,7 @@
 // Licensed under the MIT License. See LICENSE file in the project root.
 
 #include "GPUTessellationSceneProxy.h"
+#include "GPUTessellationLOD.h"
 #include "GPUTessellationRendering.h"
 #include "GPUTessellationComponent.h"
 #include "GPUTessellationMeshBuilder.h"
@@ -70,7 +71,7 @@ FGPUTessellationSceneProxy::FGPUTessellationSceneProxy(UGPUTessellationComponent
 	, VertexFactory(GetScene().GetFeatureLevel())
 	, ShadowVertexFactory(GetScene().GetFeatureLevel())
 	, bMeshValid(false)
-	, bUsePatchMode(Settings.LODMode == EGPUTessellationLODMode::DistanceBasedPatches || Settings.LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree)
+	, bUsePatchMode(Settings.LODMode == EGPUTessellationLODMode::DistanceBasedPatches || IsQuadtreeTessellationMode(Settings.LODMode))
 	, bEnableDebugLogging(Component->bEnableDebugLogging)
 	, bShowPatchDebugVisualization(Component->bShowPatchDebugVisualization)
 	, LastLogTime(0.0)
@@ -199,7 +200,7 @@ FGPUTessellationSceneProxy::FGPUTessellationSceneProxy(UGPUTessellationComponent
 			{
 				if (bDebugLog)
 				{
-					if (EffectiveSettings.LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree)
+					if (IsQuadtreeTessellationMode(EffectiveSettings.LODMode))
 					{
 						UE_LOG(LogTemp, Warning, TEXT("GPUTessellation: Starting QUADTREE generation on render thread - Roots:%dx%d MaxDepth:%d"),
 							EffectiveSettings.QuadtreeRootTileCountX, EffectiveSettings.QuadtreeRootTileCountY, EffectiveSettings.QuadtreeMaxDepth);
@@ -218,7 +219,7 @@ FGPUTessellationSceneProxy::FGPUTessellationSceneProxy(UGPUTessellationComponent
 				// For now, pass nullptr (per-frame culling happens in RenderPatches)
 				const FConvexVolume* ViewFrustum = nullptr;
 
-				if (EffectiveSettings.LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree)
+				if (IsQuadtreeTessellationMode(EffectiveSettings.LODMode))
 				{
 					MeshBuilder.ExecuteQuadtreeTessellationPipeline(
 						GraphBuilder,
@@ -578,7 +579,7 @@ void FGPUTessellationSceneProxy::RenderPatches(
 			// view), so PatchInfo.bVisible is always true. We do a cheap per-view test
 			// here using the view we actually have, honouring the user-facing
 			// bEnablePatchCulling setting.
-			const bool bDoFrustumCull = (Settings.LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree ? Settings.bEnableQuadtreeCulling : Settings.bEnablePatchCulling) && View != nullptr;
+			const bool bDoFrustumCull = (IsQuadtreeTessellationMode(Settings.LODMode) ? Settings.bEnableQuadtreeCulling : Settings.bEnablePatchCulling) && View != nullptr;
 
 			// Render each patch
 			for (int32 PatchIndex = 0; PatchIndex < TotalPatches; ++PatchIndex)
@@ -1006,7 +1007,7 @@ void FGPUTessellationSceneProxy::UpdateDynamicData_RenderThread(FGPUTessellation
 		{
 			LastUpdateLogTime = CurrentTime;
 			UE_LOG(LogTemp, Warning, TEXT("GPUTessellation: UpdateDynamicData - %s with camera at: %s"),
-				bAllowPersistentStateOnly ? TEXT("updating persistent patch state") : (Settings.LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree ? TEXT("regenerating quadtree leaves") : TEXT("regenerating patches")),
+				bAllowPersistentStateOnly ? TEXT("updating persistent patch state") : (IsQuadtreeTessellationMode(Settings.LODMode) ? TEXT("regenerating quadtree leaves") : TEXT("regenerating patches")),
 				*CameraPosition.ToString());
 		}
 	}
@@ -1032,7 +1033,7 @@ void FGPUTessellationSceneProxy::UpdateDynamicData_RenderThread(FGPUTessellation
 		FGPUTessellationMeshBuilder MeshBuilder;
 		FRDGBuilder GraphBuilder(RHICmdList);
 
-		if (Settings.LODMode == EGPUTessellationLODMode::DistanceBasedQuadtree)
+		if (IsQuadtreeTessellationMode(Settings.LODMode))
 		{
 			MeshBuilder.ExecuteQuadtreeTessellationPipeline(
 				GraphBuilder,

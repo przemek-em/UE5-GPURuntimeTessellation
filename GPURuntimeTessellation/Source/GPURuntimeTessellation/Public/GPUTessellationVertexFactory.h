@@ -8,6 +8,17 @@
 #include "LocalVertexFactory.h"
 #include "RHICommandList.h"
 
+/** Per-draw CDLOD state; owned by the mesh collector, never shared/mutated between views. */
+struct FGPUTessellationCDLODBatchData
+{
+	FVector4f Patch = FVector4f(0, 0, 1, 1);
+	FVector4f Grid = FVector4f(64, 0, 0, 0); // quads, first morph level, level limit, coarse edge mask
+	FVector4f Distance = FVector4f(2000, 2, .7f, 0); // finest end, range ratio, morph start ratio, height offset
+	FVector3f CameraLocal = FVector3f::ZeroVector;
+	uint32 SurfaceFlags = 0; // disabled normals, inverted normals, sine height
+	float NormalIntensity = 1;
+};
+
 /**
  * Vertex Factory for GPU-tessellated geometry
  * Binds GPU buffer SRVs directly without CPU data
@@ -77,6 +88,7 @@ public:
 	float HeightNormalTexelStep = 1.0f;
 	float HeightNormalPlaneSizeX = 1000.0f;
 	float HeightNormalPlaneSizeY = 1000.0f;
+	bool bUseCDLOD = false;
 };
 
 /** GPUScene-capable variant used only by shadow-depth views that require instance culling. */

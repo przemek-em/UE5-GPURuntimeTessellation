@@ -38,6 +38,13 @@ public:
 		HeightNormalTexelStepParameter.Bind(ParameterMap, TEXT("HeightNormalTexelStep"));
 		HeightNormalPlaneSizeXParameter.Bind(ParameterMap, TEXT("HeightNormalPlaneSizeX"));
 		HeightNormalPlaneSizeYParameter.Bind(ParameterMap, TEXT("HeightNormalPlaneSizeY"));
+		UseCDLODParameter.Bind(ParameterMap, TEXT("bUseCDLOD"));
+		CDLODPatchParameter.Bind(ParameterMap, TEXT("CDLODPatch"));
+		CDLODGridParameter.Bind(ParameterMap, TEXT("CDLODGrid"));
+		CDLODDistanceParameter.Bind(ParameterMap, TEXT("CDLODDistance"));
+		CDLODCameraParameter.Bind(ParameterMap, TEXT("CDLODCameraLocal"));
+		CDLODFlagsParameter.Bind(ParameterMap, TEXT("CDLODSurfaceFlags"));
+		CDLODNormalIntensityParameter.Bind(ParameterMap, TEXT("CDLODNormalIntensity"));
 	}
 
 	void GetElementShaderBindings(
@@ -52,6 +59,16 @@ public:
 		FVertexInputStreamArray& VertexStreams) const
 	{
 		const FGPUTessellationVertexFactory* GPUVertexFactory = static_cast<const FGPUTessellationVertexFactory*>(VertexFactory);
+		const FGPUTessellationCDLODBatchData DefaultCDLOD;
+		const bool bCDLOD = GPUVertexFactory->bUseCDLOD && BatchElement.UserData != nullptr;
+		const auto& CDLOD = bCDLOD ? *static_cast<const FGPUTessellationCDLODBatchData*>(BatchElement.UserData) : DefaultCDLOD;
+		if (UseCDLODParameter.IsBound()) { ShaderBindings.Add(UseCDLODParameter, bCDLOD ? 1u : 0u); }
+		if (CDLODPatchParameter.IsBound()) { ShaderBindings.Add(CDLODPatchParameter, CDLOD.Patch); }
+		if (CDLODGridParameter.IsBound()) { ShaderBindings.Add(CDLODGridParameter, CDLOD.Grid); }
+		if (CDLODDistanceParameter.IsBound()) { ShaderBindings.Add(CDLODDistanceParameter, CDLOD.Distance); }
+		if (CDLODCameraParameter.IsBound()) { ShaderBindings.Add(CDLODCameraParameter, CDLOD.CameraLocal); }
+		if (CDLODFlagsParameter.IsBound()) { ShaderBindings.Add(CDLODFlagsParameter, CDLOD.SurfaceFlags); }
+		if (CDLODNormalIntensityParameter.IsBound()) { ShaderBindings.Add(CDLODNormalIntensityParameter, CDLOD.NormalIntensity); }
 
 		// Bind GPU buffer SRVs to shader parameters
 		if (PositionBufferParameter.IsBound() && GPUVertexFactory->PositionSRV.IsValid())
@@ -128,6 +145,13 @@ public:
 	}
 
 private:
+	LAYOUT_FIELD(FShaderParameter, UseCDLODParameter);
+	LAYOUT_FIELD(FShaderParameter, CDLODPatchParameter);
+	LAYOUT_FIELD(FShaderParameter, CDLODGridParameter);
+	LAYOUT_FIELD(FShaderParameter, CDLODDistanceParameter);
+	LAYOUT_FIELD(FShaderParameter, CDLODCameraParameter);
+	LAYOUT_FIELD(FShaderParameter, CDLODFlagsParameter);
+	LAYOUT_FIELD(FShaderParameter, CDLODNormalIntensityParameter);
 	LAYOUT_FIELD(FShaderResourceParameter, PositionBufferParameter);
 	LAYOUT_FIELD(FShaderResourceParameter, NormalBufferParameter);
 	LAYOUT_FIELD(FShaderResourceParameter, UVBufferParameter);
