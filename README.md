@@ -21,7 +21,7 @@ The plugin is actor/component driven: it builds renderable GPU geometry buffers 
 ## Main Features
 
 - **Planar GPU tessellation** through `UGPUTessellationComponent` and `AGPUTessellationActor`.
-- **Experimental tiled heightfields** through `UGPUTiledTessellationComponent` and `AGPUTiledTessellationActor`: separate heightmaps, continuous UVs, neighbor-aware normals, tile culling, and a geometry budget. See [current findings and usage](TILED_TESSELLATION_RENDERER_FINDINGS.md); streaming and adaptive tile LOD remain future work.
+- **Experimental tiled heightfields** through `UGPUTiledTessellationComponent` and `AGPUTiledTessellationActor`: separate heightmaps, continuous UVs, neighbor-aware normals, tile culling, and a geometry budget. Streaming and adaptive tile LOD remain future work.
 - **Arbitrary static mesh tessellation** through `UGPUMeshTessellationComponent` and `AGPUMeshTessellationActor`.
 - **Vector displacement maps** through `UGPUVectorDisplacementComponent` and `AGPUVectorDisplacementActor`.
 - **Procedural ocean displacement** through `UGPUOceanComponent`.
@@ -205,10 +205,6 @@ For tangent-space normal maps on generated geometry, make sure the material setu
 
 ## Renderer Feature Compatibility
 
-2026-10-01: updated against this workspace. Detailed findings, implementation scope, and remaining work are in [TILED_TESSELLATION_RENDERER_FINDINGS.md](TILED_TESSELLATION_RENDERER_FINDINGS.md).
-
-Sunlight/normal behavior, shadow caster fixes, and distant-terrain setup are covered in [TERRAIN_SHADOW_LIGHTING_FINDINGS.md](TERRAIN_SHADOW_LIGHTING_FINDINGS.md).
-
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Motion vectors / velocity | Transform history wired; deformation incomplete | Proxies use scene-provided previous transforms and output-velocity state, with material opacity applied before velocity relevance. Previous GPU-displaced vertex buffers are still absent, so animated displacement, remeshing, quadtree changes, and ocean motion do not have complete deformation vectors. |
@@ -295,7 +291,6 @@ Tess->UpdateTessellatedMesh();
 - Check Cast Shadow and Dynamic Shadow. For distant terrain, enable Lighting > Advanced > Far Shadow and configure the directional light's raster shadow coverage. These generated meshes have no distance-field or ray-tracing representation.
 - For conventional maps, distribute long distances over multiple cascades. The reported 4096-scale, 40.96 km terrain improved significantly when its 20 km dynamic shadow range used 4 cascades instead of 1. More cascades do not add terrain triangles; tune quadtree detail separately.
 - Inspect the VSM Shadow Mask, then compare Geometry Based normals with material normal detail disconnected and higher actual tessellation. Fine height-texture normals can exceed the geometry's shadow detail.
-- See [the lighting investigation](TERRAIN_SHADOW_LIGHTING_FINDINGS.md) for confirmed fixes and validation scope.
 
 ### Collision lags or appears late
 
